@@ -161,6 +161,82 @@ def pick_random_file(directory: Path, extensions: tuple[str, ...]) -> Path | Non
     return random.choice(files) if files else None
 
 
+def fetch_pixabay_montage(query: str, tmp_dir: Path, needed_duration: float) -> Path | None:
+    """Download stock clips from Pixabay and build a dynamic 3.5s-cut montage."""
+    api_key = os.environ.get("PIXABAY_API_KEY", "").strip()
+    if not api_key:
+        return None
+
+    try:
+        q = urllib.parse.quote(query)
+        url = f"https://pixabay.com/api/videos/?key={api_key}&q={q}&per_page=10"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        hits = data.get("hits", [])
+        if not hits:
+            return None
+
+        random.shuffle(hits)
+        clip_len = 3.5
+        num_needed = max(1, int(needed_duration / clip_len) + 1)
+        segment_paths = []
+
+        for idx, hit in enumerate(hits):
+            if len(segment_paths) >= num_needed:
+                break
+            videos = hit.get("videos", {})
+            v_info = videos.get("medium") or videos.get("small") or videos.get("large")
+            if not v_info or not v_info.get("url"):
+                continue
+
+            raw_clip = tmp_dir / f"pixabay_raw_{idx}.mp4"
+            seg_clip = tmp_dir / f"pixabay_seg_{idx}.mp4"
+
+            dl_req = urllib.request.Request(v_info["url"], headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(dl_req, timeout=30) as r_vid:
+                raw_clip.write_bytes(r_vid.read())
+
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", str(raw_clip),
+                    "-t", f"{clip_len}",
+                    "-vf", "scale=1088:1934:force_original_aspect_ratio=increase,crop=1088:1934,setsar=1,fps=30",
+                    "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    str(seg_clip),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            segment_paths.append(seg_clip)
+
+        if not segment_paths:
+            return None
+
+        concat_list = tmp_dir / "concat_pb.txt"
+        while len(segment_paths) < num_needed:
+            segment_paths.append(segment_paths[len(segment_paths) % len(segment_paths)])
+
+        concat_list.write_text(
+            "".join(f"file '{p.name}'\n" for p in segment_paths),
+            encoding="utf-8",
+        )
+        montage_path = tmp_dir / "montage_pb.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(montage_path)],
+            cwd=str(tmp_dir),
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return montage_path
+    except Exception as exc:
+        print(f"[WARN] Pixabay fetch failed: {exc}")
+        return None
+
+
 def fetch_pexels_montage(query: str, tmp_dir: Path, needed_duration: float) -> Path | None:
     """Download portrait stock clips from Pexels and build a dynamic 3.5s-cut montage."""
     api_key = os.environ.get("PEXELS_API_KEY", "").strip()
@@ -272,8 +348,13 @@ def render_video(script: dict, output_dir: Path) -> dict:
             tmp_dir,
             duration,
         )
-        local_bg = None if pexels_bg else pick_random_file(ASSETS_BG_DIR, (".mp4", ".mov", ".webm"))
-        bg_clip = pexels_bg or local_bg
+        pixabay_bg = None if pexels_bg else fetch_pixabay_montage(
+            script.get("pexels_query", "technology"),
+            tmp_dir,
+            duration,
+        )
+        local_bg = None if (pexels_bg or pixabay_bg) else pick_random_file(ASSETS_BG_DIR, (".mp4", ".mov", ".webm"))
+        bg_clip = pexels_bg or pixabay_bg or local_bg
         music_clip = pick_random_file(ASSETS_MUSIC_DIR, (".mp3", ".wav", ".m4a"))
 
         inputs = []
