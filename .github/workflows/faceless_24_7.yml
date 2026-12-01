@@ -40,6 +40,7 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           OFFER_URL_EN_AI: ${{ secrets.OFFER_URL_EN_AI }}
           OFFER_URL_RU_RF: ${{ secrets.OFFER_URL_RU_RF }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python run_pipeline.py --tracks en_ai ru_rf

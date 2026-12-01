@@ -5,6 +5,8 @@ import os
 import random
 import subprocess
 import tempfile
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,11 +31,8 @@ def format_ass_time(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
 
 
-def build_ass_subtitles(words: list[dict], ass_path: Path, is_ru: bool = False) -> None:
-    """
-    Build CapCut/Hormozi-style centered 9:16 ASS subtitles with active word highlight.
-    words: list of {"text": str, "start": float, "end": float}
-    """
+def build_ass_subtitles(words: list[dict], ass_path: Path) -> None:
+    """Build centered 9:16 ASS subtitles with active word highlight."""
     font_name = "DejaVu Sans" if os.name != "nt" else "Arial"
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -44,7 +43,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},74,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,3,5,60,60,120,1
+Style: Default,{font_name},76,&H00FFFFFF,&H0000FFFF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,7,3,5,60,60,120,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -71,7 +70,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             for j, item in enumerate(chunk):
                 clean_word = item["text"].replace("{", "").replace("}", "").upper()
                 if j == w_idx:
-                    # Bright yellow highlight + slight pop
                     styled_parts.append(r"{\c&H00FFFF&\fscx112\fscy112}" + clean_word + r"{\c&HFFFFFF&\fscx100\fscy100}")
                 else:
                     styled_parts.append(clean_word)
@@ -163,6 +161,86 @@ def pick_random_file(directory: Path, extensions: tuple[str, ...]) -> Path | Non
     return random.choice(files) if files else None
 
 
+def fetch_pexels_montage(query: str, tmp_dir: Path, needed_duration: float) -> Path | None:
+    """Download portrait stock clips from Pexels and build a dynamic 3.5s-cut montage."""
+    api_key = os.environ.get("PEXELS_API_KEY", "").strip()
+    if not api_key:
+        return None
+
+    try:
+        q = urllib.parse.quote(query)
+        url = f"https://api.pexels.com/videos/search?query={q}&orientation=portrait&per_page=10"
+        req = urllib.request.Request(url, headers={"Authorization": api_key, "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        videos = data.get("videos", [])
+        if not videos:
+            return None
+
+        random.shuffle(videos)
+        clip_len = 3.5
+        num_needed = max(1, int(needed_duration / clip_len) + 1)
+        segment_paths = []
+
+        for idx, vid in enumerate(videos):
+            if len(segment_paths) >= num_needed:
+                break
+            files = sorted(
+                [vf for vf in vid.get("video_files", []) if vf.get("file_type") == "video/mp4"],
+                key=lambda x: abs((x.get("height") or 0) - 1280),
+            )
+            if not files:
+                continue
+            dl_url = files[0]["link"]
+            raw_clip = tmp_dir / f"pexels_raw_{idx}.mp4"
+            seg_clip = tmp_dir / f"pexels_seg_{idx}.mp4"
+
+            dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(dl_req, timeout=30) as r_vid:
+                raw_clip.write_bytes(r_vid.read())
+
+            # Cut 3.5s segment normalized to 1088x1934 30fps
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", str(raw_clip),
+                    "-t", f"{clip_len}",
+                    "-vf", "scale=1088:1934:force_original_aspect_ratio=increase,crop=1088:1934,setsar=1,fps=30",
+                    "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    str(seg_clip),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            segment_paths.append(seg_clip)
+
+        if not segment_paths:
+            return None
+
+        concat_list = tmp_dir / "concat.txt"
+        # Repeat segments if fewer than needed
+        while len(segment_paths) < num_needed:
+            segment_paths.append(segment_paths[len(segment_paths) % len(segment_paths)])
+
+        concat_list.write_text(
+            "".join(f"file '{p.name}'\n" for p in segment_paths),
+            encoding="utf-8",
+        )
+        montage_path = tmp_dir / "montage.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(montage_path)],
+            cwd=str(tmp_dir),
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return montage_path
+    except Exception as exc:
+        print(f"[WARN] Pexels fetch failed, using fallback background: {exc}")
+        return None
+
+
 def render_video(script: dict, output_dir: Path) -> dict:
     output_dir.mkdir(parents=True, exist_ok=True)
     full_text = f"{script['hook']} {script['body']} {script['cta']}"
@@ -181,15 +259,21 @@ def render_video(script: dict, output_dir: Path) -> dict:
             raise RuntimeError("Edge-TTS returned no word boundaries.")
 
         duration = get_audio_duration(voice_mp3) + 0.4
-        build_ass_subtitles(words, subs_ass, is_ru=(script["track"] == "ru_rf"))
+        build_ass_subtitles(words, subs_ass)
 
         # Uniquification parameters
         speed_factor = round(random.uniform(0.985, 1.015), 4)
-        brightness = round(random.uniform(-0.03, 0.03), 3)
-        contrast = round(random.uniform(0.97, 1.05), 3)
-        saturation = round(random.uniform(0.98, 1.08), 3)
+        brightness = round(random.uniform(-0.12, -0.06), 3)  # Slight darken for crisp subtitles
+        contrast = round(random.uniform(1.02, 1.08), 3)
+        saturation = round(random.uniform(1.02, 1.12), 3)
 
-        bg_clip = pick_random_file(ASSETS_BG_DIR, (".mp4", ".mov", ".webm"))
+        pexels_bg = fetch_pexels_montage(
+            script.get("pexels_query", "technology abstract"),
+            tmp_dir,
+            duration,
+        )
+        local_bg = None if pexels_bg else pick_random_file(ASSETS_BG_DIR, (".mp4", ".mov", ".webm"))
+        bg_clip = pexels_bg or local_bg
         music_clip = pick_random_file(ASSETS_MUSIC_DIR, (".mp3", ".wav", ".m4a"))
 
         inputs = []
@@ -202,15 +286,14 @@ def render_video(script: dict, output_dir: Path) -> dict:
                 f"crop=1080:1920,setsar=1,fps=30,"
             )
         else:
-            # Fast procedural animated gradient background (rendered at 270x480 then upscaled)
             r_shift = random.randint(0, 100)
             g_shift = random.randint(0, 100)
             b_shift = random.randint(0, 100)
             bg_src = (
                 f"color=c=black:s=270x480:r=30:d={duration:.2f},"
-                f"geq=r='80+60*sin(2*PI*(X/270+T*0.18+{r_shift}))':"
-                f"g='40+50*cos(2*PI*(Y/480-T*0.14+{g_shift}))':"
-                f"b='110+80*sin(2*PI*((X+Y)/600+T*0.12+{b_shift}))',"
+                f"geq=r='40+35*sin(2*PI*(X/270+T*0.18+{r_shift}))':"
+                f"g='25+30*cos(2*PI*(Y/480-T*0.14+{g_shift}))':"
+                f"b='75+55*sin(2*PI*((X+Y)/600+T*0.12+{b_shift}))',"
                 f"scale=1080:1920:flags=bilinear"
             )
             inputs.extend(["-f", "lavfi", "-i", bg_src])
@@ -219,32 +302,28 @@ def render_video(script: dict, output_dir: Path) -> dict:
         # Voice input is index 1
         inputs.extend(["-i", str(voice_mp3)])
 
-        # Music input is index 2 (either file or synthesized ambient pad)
-        if music_clip:
-            inputs.extend(["-stream_loop", "-1", "-i", str(music_clip)])
-        else:
-            ambient_src = (
-                f"aevalsrc='0.3*sin(2*PI*110*t)+0.2*sin(2*PI*164.81*t)+0.2*sin(2*PI*220*t)':"
-                f"s=44100:d={duration:.2f}"
-            )
-            inputs.extend(["-f", "lavfi", "-i", ambient_src])
-
-        # Video filter: uniquification + ASS subtitles (using relative filename via cwd=tmp_dir)
+        total_out_dur = duration / speed_factor
+        # Video filter: uniquification + retention progress bar at bottom + ASS subtitles
         v_filter = (
             f"{v_in}"
             f"eq=brightness={brightness}:contrast={contrast}:saturation={saturation},"
             f"setpts=PTS/{speed_factor},"
+            f"drawbox=x=0:y=1906:w='iw*min(1,t/{total_out_dur:.2f})':h=14:color=yellow@0.9:t=fill,"
             f"ass=subtitles.ass[vout]"
         )
         filter_parts.append(v_filter)
 
-        # Audio filter: voice + quiet music + micro speed shift
-        music_vol = 0.10 if music_clip else 0.04
-        a_filter = (
-            f"[1:a]atempo={speed_factor},volume=1.15[voice];"
-            f"[2:a]lowpass=f=1200,volume={music_vol}[bgm];"
-            f"[voice][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-        )
+        # Audio filter: clean voice + optional real music track (NO synthetic hum!)
+        if music_clip:
+            inputs.extend(["-stream_loop", "-1", "-i", str(music_clip)])
+            a_filter = (
+                f"[1:a]atempo={speed_factor},volume=1.35[voice];"
+                f"[2:a]volume=0.12[bgm];"
+                f"[voice][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+            )
+        else:
+            a_filter = f"[1:a]atempo={speed_factor},volume=1.35[aout]"
+
         filter_parts.append(a_filter)
 
         cmd = [
@@ -254,10 +333,10 @@ def render_video(script: dict, output_dir: Path) -> dict:
             "-filter_complex", ";".join(filter_parts),
             "-map", "[vout]",
             "-map", "[aout]",
-            "-t", f"{duration / speed_factor:.2f}",
+            "-t", f"{total_out_dur:.2f}",
             "-c:v", "libx264",
             "-preset", "veryfast",
-            "-crf", "23",
+            "-crf", "22",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
             "-b:a", "128k",
