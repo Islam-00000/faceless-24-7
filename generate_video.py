@@ -1,12 +1,15 @@
 import argparse
 import asyncio
+import csv
 import json
 import os
 import random
 import subprocess
 import tempfile
+import textwrap
 import urllib.parse
 import urllib.request
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -17,6 +20,7 @@ ASSETS_BG_DIR = BASE_DIR / "assets" / "backgrounds"
 ASSETS_MUSIC_DIR = BASE_DIR / "assets" / "music"
 OUTPUT_DIR = BASE_DIR / "output"
 SCRIPTS_FILE = BASE_DIR / "scripts_bank.json"
+LOG_FILE = BASE_DIR / "channels_log.csv"
 
 
 def format_ass_time(seconds: float) -> str:
@@ -31,8 +35,14 @@ def format_ass_time(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
 
 
-def build_ass_subtitles(words: list[dict], ass_path: Path, is_ru: bool = False, total_dur: float = 25.0) -> None:
-    """Build centered 9:16 ASS subtitles with active word highlight and safe mobile margins."""
+def build_ass_subtitles(
+    words: list[dict],
+    ass_path: Path,
+    is_ru: bool = False,
+    total_dur: float = 25.0,
+    hook_banner: str = "",
+) -> None:
+    """Build centered 9:16 ASS subtitles + top hook banner + bottom CTA banner."""
     font_name = "DejaVu Sans" if os.name != "nt" else "Arial"
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -43,13 +53,21 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},58,&H00FFFFFF,&H0000FFFF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,6,3,5,110,110,120,1
-Style: CtaBanner,{font_name},44,&H0000FFFF,&H0000FFFF,&H00000000,&HCC000000,-1,0,0,0,100,100,0,0,3,12,0,2,80,80,320,1
+Style: Default,{font_name},56,&H00FFFFFF,&H0000FFFF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,6,3,5,110,110,120,1
+Style: HookBanner,{font_name},48,&H00FFFFFF,&H00FFFFFF,&H001414D8,&H001414D8,-1,0,0,0,100,100,0,0,3,16,0,8,90,90,230,1
+Style: CtaBanner,{font_name},40,&H00000000,&H00000000,&H0000FFFF,&H0000FFFF,-1,0,0,0,100,100,0,0,3,14,0,2,90,90,340,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
+
+    if hook_banner:
+        wrapped_hook = r"\N".join(textwrap.wrap(hook_banner.upper(), width=24))
+        lines.append(
+            f"Dialogue: 2,{format_ass_time(0.0)},{format_ass_time(min(3.8, total_dur))},HookBanner,,0,0,0,,{wrapped_hook}\n"
+        )
+
     chunk_size = 2
     chunks = [words[i : i + chunk_size] for i in range(0, len(words), chunk_size)]
 
@@ -80,10 +98,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 f"Dialogue: 0,{format_ass_time(w_start)},{format_ass_time(w_end)},Default,,0,0,0,,{text_line}\n"
             )
 
-    cta_start = max(0.0, total_dur - 4.5)
-    cta_text = "ССЫЛКА В ПРОФИЛЕ И ЗАКРЕПЕ" if is_ru else "LINK IN BIO & PINNED COMMENT"
+    cta_start = max(0.0, total_dur - 4.8)
+    cta_text = ">>> ССЫЛКА В ПРОФИЛЕ И ЗАКРЕПЕ <<<" if is_ru else ">>> LINK IN BIO & PINNED COMMENT <<<"
     lines.append(
-        f"Dialogue: 1,{format_ass_time(cta_start)},{format_ass_time(total_dur)},CtaBanner,,0,0,0,,{cta_text}\n"
+        f"Dialogue: 2,{format_ass_time(cta_start)},{format_ass_time(total_dur)},CtaBanner,,0,0,0,,{cta_text}\n"
     )
 
     ass_path.write_text("".join(lines), encoding="utf-8")
@@ -103,11 +121,11 @@ def split_sentence_to_words(text: str, start_sec: float, dur_sec: float) -> list
     return result
 
 
-async def _run_tts(text: str, voice: str, mp3_path: Path, boundary: str) -> list[dict]:
+async def _run_tts(text: str, voice: str, mp3_path: Path, boundary: str, rate: str = "+0%") -> list[dict]:
     communicate = edge_tts.Communicate(
         text=text,
         voice=voice,
-        rate="+10%",
+        rate=rate,
         boundary=boundary,
     )
     words = []
@@ -131,17 +149,29 @@ async def _run_tts(text: str, voice: str, mp3_path: Path, boundary: str) -> list
 
 
 async def synthesize_voice(text: str, voice: str, mp3_path: Path) -> list[dict]:
-    """Generate 1.1x speed TTS audio via Edge-TTS and return word timestamps."""
+    """Generate TTS audio via Edge-TTS and return word timestamps (fast fallback)."""
     clean_text = (
         text.replace(" — ", ", ")
         .replace(" – ", ", ")
         .replace(" - ", ", ")
         .replace("—", ", ")
     )
-    for candidate_voice in (voice, "en-US-AndrewMultilingualNeural"):
+    fallback_voice = "en-US-AvaMultilingualNeural" if "Svetlana" in voice or "Ava" in voice or "Emma" in voice else "en-US-AndrewMultilingualNeural"
+
+    if voice.startswith("ru-"):
+        try:
+            words = await _run_tts(clean_text, voice, mp3_path, boundary="SentenceBoundary", rate="+0%")
+            if words:
+                return words
+        except edge_tts.exceptions.NoAudioReceived:
+            pass
+
+    for candidate_voice in (voice, fallback_voice):
+        if candidate_voice == voice and voice.startswith("ru-"):
+            continue
         for boundary in ("WordBoundary", "SentenceBoundary"):
             try:
-                words = await _run_tts(clean_text, candidate_voice, mp3_path, boundary=boundary)
+                words = await _run_tts(clean_text, candidate_voice, mp3_path, boundary=boundary, rate="+0%")
                 if words:
                     return words
             except edge_tts.exceptions.NoAudioReceived:
@@ -168,159 +198,121 @@ def pick_random_file(directory: Path, extensions: tuple[str, ...]) -> Path | Non
     return random.choice(files) if files else None
 
 
-def fetch_pixabay_montage(query: str, tmp_dir: Path, needed_duration: float) -> Path | None:
-    """Download stock clips from Pixabay and build a dynamic 3.5s-cut montage."""
-    api_key = os.environ.get("PIXABAY_API_KEY", "").strip()
-    if not api_key:
-        return None
+def _build_montage_from_urls(urls: list[str], tmp_dir: Path, needed_duration: float, prefix: str) -> Path | None:
+    clip_len = 2.2
+    num_needed = max(1, int(needed_duration / clip_len) + 2)
+    max_downloads = 5
+    segment_paths = []
+    downloaded = 0
 
-    try:
-        q = urllib.parse.quote(query)
-        url = f"https://pixabay.com/api/videos/?key={api_key}&q={q}&per_page=10"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-
-        hits = data.get("hits", [])
-        if not hits:
-            return None
-
-        random.shuffle(hits)
-        clip_len = 3.5
-        num_needed = max(1, int(needed_duration / clip_len) + 1)
-        segment_paths = []
-
-        for idx, hit in enumerate(hits):
-            if len(segment_paths) >= num_needed:
-                break
-            videos = hit.get("videos", {})
-            v_info = videos.get("medium") or videos.get("small") or videos.get("large")
-            if not v_info or not v_info.get("url"):
-                continue
-
-            raw_clip = tmp_dir / f"pixabay_raw_{idx}.mp4"
-            seg_clip = tmp_dir / f"pixabay_seg_{idx}.mp4"
-
-            dl_req = urllib.request.Request(v_info["url"], headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(dl_req, timeout=30) as r_vid:
+    for idx, dl_url in enumerate(urls):
+        if downloaded >= max_downloads or len(segment_paths) >= num_needed:
+            break
+        raw_clip = tmp_dir / f"{prefix}_raw_{idx}.mp4"
+        try:
+            dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(dl_req, timeout=20) as r_vid:
                 raw_clip.write_bytes(r_vid.read())
+            downloaded += 1
 
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-i", str(raw_clip),
-                    "-t", f"{clip_len}",
-                    "-vf", "scale=1088:1934:force_original_aspect_ratio=increase,crop=1088:1934,setsar=1,fps=30",
-                    "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-                    str(seg_clip),
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            segment_paths.append(seg_clip)
+            dur = get_audio_duration(raw_clip)
+            offsets = [0.0]
+            if dur > 5.0:
+                offsets.append(min(3.0, dur - clip_len - 0.2))
 
-        if not segment_paths:
-            return None
+            for sub_i, start_ss in enumerate(offsets):
+                seg_clip = tmp_dir / f"{prefix}_seg_{idx}_{sub_i}.mp4"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-ss", f"{max(0.0, start_ss):.2f}", "-i", str(raw_clip),
+                        "-t", f"{clip_len}",
+                        "-vf", "scale=1088:1934:force_original_aspect_ratio=increase,crop=1088:1934,setsar=1,fps=30",
+                        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                        str(seg_clip),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                segment_paths.append(seg_clip)
+        except Exception:
+            continue
 
-        concat_list = tmp_dir / "concat_pb.txt"
-        while len(segment_paths) < num_needed:
-            segment_paths.append(segment_paths[len(segment_paths) % len(segment_paths)])
-
-        concat_list.write_text(
-            "".join(f"file '{p.name}'\n" for p in segment_paths),
-            encoding="utf-8",
-        )
-        montage_path = tmp_dir / "montage_pb.mp4"
-        subprocess.run(
-            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(montage_path)],
-            cwd=str(tmp_dir),
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return montage_path
-    except Exception as exc:
-        print(f"[WARN] Pixabay fetch failed: {exc}")
+    if not segment_paths:
         return None
+
+    random.shuffle(segment_paths)
+    concat_list = tmp_dir / f"concat_{prefix}.txt"
+    while len(segment_paths) < num_needed:
+        segment_paths.append(segment_paths[len(segment_paths) % len(segment_paths)])
+
+    concat_list.write_text("".join(f"file '{p.name}'\n" for p in segment_paths), encoding="utf-8")
+    montage_path = tmp_dir / f"montage_{prefix}.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(montage_path)],
+        cwd=str(tmp_dir),
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return montage_path
 
 
 def fetch_pexels_montage(query: str, tmp_dir: Path, needed_duration: float) -> Path | None:
-    """Download portrait stock clips from Pexels and build a dynamic 3.5s-cut montage."""
     api_key = os.environ.get("PEXELS_API_KEY", "").strip()
     if not api_key:
         return None
-
     try:
         q = urllib.parse.quote(query)
-        url = f"https://api.pexels.com/videos/search?query={q}&orientation=portrait&per_page=10"
+        url = f"https://api.pexels.com/videos/search?query={q}&orientation=portrait&per_page=15"
         req = urllib.request.Request(url, headers={"Authorization": api_key, "User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-
         videos = data.get("videos", [])
-        if not videos:
-            return None
-
         random.shuffle(videos)
-        clip_len = 3.5
-        num_needed = max(1, int(needed_duration / clip_len) + 1)
-        segment_paths = []
-
-        for idx, vid in enumerate(videos):
-            if len(segment_paths) >= num_needed:
-                break
+        urls = []
+        for vid in videos:
             files = sorted(
                 [vf for vf in vid.get("video_files", []) if vf.get("file_type") == "video/mp4"],
                 key=lambda x: abs((x.get("height") or 0) - 1280),
             )
-            if not files:
-                continue
-            dl_url = files[0]["link"]
-            raw_clip = tmp_dir / f"pexels_raw_{idx}.mp4"
-            seg_clip = tmp_dir / f"pexels_seg_{idx}.mp4"
-
-            dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(dl_req, timeout=30) as r_vid:
-                raw_clip.write_bytes(r_vid.read())
-
-            # Cut 3.5s segment normalized to 1088x1934 30fps
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-i", str(raw_clip),
-                    "-t", f"{clip_len}",
-                    "-vf", "scale=1088:1934:force_original_aspect_ratio=increase,crop=1088:1934,setsar=1,fps=30",
-                    "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-                    str(seg_clip),
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            segment_paths.append(seg_clip)
-
-        if not segment_paths:
-            return None
-
-        concat_list = tmp_dir / "concat.txt"
-        # Repeat segments if fewer than needed
-        while len(segment_paths) < num_needed:
-            segment_paths.append(segment_paths[len(segment_paths) % len(segment_paths)])
-
-        concat_list.write_text(
-            "".join(f"file '{p.name}'\n" for p in segment_paths),
-            encoding="utf-8",
-        )
-        montage_path = tmp_dir / "montage.mp4"
-        subprocess.run(
-            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(montage_path)],
-            cwd=str(tmp_dir),
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return montage_path
+            if files:
+                urls.append(files[0]["link"])
+        return _build_montage_from_urls(urls, tmp_dir, needed_duration, "pexels")
     except Exception as exc:
-        print(f"[WARN] Pexels fetch failed, using fallback background: {exc}")
+        print(f"[WARN] Pexels fetch failed: {exc}")
+        return None
+
+
+def fetch_pixabay_montage(query: str, tmp_dir: Path, needed_duration: float) -> Path | None:
+    api_key = os.environ.get("PIXABAY_API_KEY", "").strip()
+    if not api_key:
+        return None
+    try:
+        q = urllib.parse.quote(query)
+        url = f"https://pixabay.com/api/videos/?key={api_key}&q={q}&per_page=15"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        hits = data.get("hits", [])
+        if not hits:
+            return None
+        # Prefer vertical clips first, then shuffle within groups
+        portrait = [h for h in hits if (h.get("videos", {}).get("medium", {}).get("height", 0) >= h.get("videos", {}).get("medium", {}).get("width", 1))]
+        other = [h for h in hits if h not in portrait]
+        random.shuffle(portrait)
+        random.shuffle(other)
+        ordered = portrait + other
+
+        urls = []
+        for hit in ordered:
+            videos = hit.get("videos", {})
+            v_info = videos.get("small") or videos.get("medium") or videos.get("tiny")
+            if v_info and v_info.get("url"):
+                urls.append(v_info["url"])
+        return _build_montage_from_urls(urls, tmp_dir, needed_duration, "pixabay")
+    except Exception as exc:
+        print(f"[WARN] Pixabay fetch failed: {exc}")
         return None
 
 
@@ -341,24 +333,40 @@ def render_video(script: dict, output_dir: Path) -> dict:
         if not words:
             raise RuntimeError("Edge-TTS returned no word boundaries.")
 
-        duration = get_audio_duration(voice_mp3) + 0.4
-        build_ass_subtitles(words, subs_ass, is_ru=(script["track"] == "ru_rf"), total_dur=duration)
+        raw_duration = get_audio_duration(voice_mp3) + 0.4
+        # Base 1.1x speed + micro-uniquification
+        speed_factor = round(random.uniform(1.08, 1.13), 4)
+        scaled_words = [
+            {
+                "text": w["text"],
+                "start": w["start"] / speed_factor,
+                "end": w["end"] / speed_factor,
+            }
+            for w in words
+        ]
+        total_out_dur = raw_duration / speed_factor
 
-        # Uniquification parameters
-        speed_factor = round(random.uniform(0.985, 1.015), 4)
-        brightness = round(random.uniform(-0.12, -0.06), 3)  # Slight darken for crisp subtitles
-        contrast = round(random.uniform(1.02, 1.08), 3)
-        saturation = round(random.uniform(1.02, 1.12), 3)
+        build_ass_subtitles(
+            scaled_words,
+            subs_ass,
+            is_ru=(script["track"] == "ru_rf"),
+            total_dur=total_out_dur,
+            hook_banner=script.get("hook_banner", ""),
+        )
+
+        brightness = round(random.uniform(-0.15, -0.09), 3)
+        contrast = round(random.uniform(1.04, 1.12), 3)
+        saturation = round(random.uniform(1.05, 1.15), 3)
 
         pexels_bg = fetch_pexels_montage(
             script.get("pexels_query", "technology abstract"),
             tmp_dir,
-            duration,
+            total_out_dur,
         )
         pixabay_bg = None if pexels_bg else fetch_pixabay_montage(
             script.get("pexels_query", "technology"),
             tmp_dir,
-            duration,
+            total_out_dur,
         )
         local_bg = None if (pexels_bg or pixabay_bg) else pick_random_file(ASSETS_BG_DIR, (".mp4", ".mov", ".webm"))
         bg_clip = pexels_bg or pixabay_bg or local_bg
@@ -378,39 +386,35 @@ def render_video(script: dict, output_dir: Path) -> dict:
             g_shift = random.randint(0, 100)
             b_shift = random.randint(0, 100)
             bg_src = (
-                f"color=c=black:s=270x480:r=30:d={duration:.2f},"
-                f"geq=r='40+35*sin(2*PI*(X/270+T*0.18+{r_shift}))':"
-                f"g='25+30*cos(2*PI*(Y/480-T*0.14+{g_shift}))':"
-                f"b='75+55*sin(2*PI*((X+Y)/600+T*0.12+{b_shift}))',"
+                f"color=c=black:s=270x480:r=30:d={total_out_dur:.2f},"
+                f"geq=r='35+30*sin(2*PI*(X/270+T*0.18+{r_shift}))':"
+                f"g='20+25*cos(2*PI*(Y/480-T*0.14+{g_shift}))':"
+                f"b='70+50*sin(2*PI*((X+Y)/600+T*0.12+{b_shift}))',"
                 f"scale=1080:1920:flags=bilinear"
             )
             inputs.extend(["-f", "lavfi", "-i", bg_src])
             v_in = "[0:v]"
 
-        # Voice input is index 1
         inputs.extend(["-i", str(voice_mp3)])
 
-        total_out_dur = duration / speed_factor
-        # Video filter: uniquification + retention progress bar at bottom + ASS subtitles
         v_filter = (
             f"{v_in}"
             f"eq=brightness={brightness}:contrast={contrast}:saturation={saturation},"
-            f"setpts=PTS/{speed_factor},"
-            f"drawbox=x=0:y=1906:w='iw*min(1,t/{total_out_dur:.2f})':h=14:color=yellow@0.9:t=fill,"
+            f"drawbox=x=0:y=1906:w='iw*min(1,t/{total_out_dur:.2f})':h=14:color=yellow@0.95:t=fill,"
             f"ass=subtitles.ass[vout]"
         )
         filter_parts.append(v_filter)
 
-        # Audio filter: clean voice + optional real music track (NO synthetic hum!)
+        fade_start = max(0.0, total_out_dur - 1.5)
         if music_clip:
             inputs.extend(["-stream_loop", "-1", "-i", str(music_clip)])
             a_filter = (
-                f"[1:a]atempo={speed_factor},volume=1.35[voice];"
-                f"[2:a]volume=0.12[bgm];"
+                f"[1:a]atempo={speed_factor},volume=1.40[voice];"
+                f"[2:a]afade=t=in:st=0:d=0.6,afade=t=out:st={fade_start:.2f}:d=1.5,volume=0.11[bgm];"
                 f"[voice][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
             )
         else:
-            a_filter = f"[1:a]atempo={speed_factor},volume=1.35[aout]"
+            a_filter = f"[1:a]atempo={speed_factor},volume=1.40[aout]"
 
         filter_parts.append(a_filter)
 
@@ -424,7 +428,7 @@ def render_video(script: dict, output_dir: Path) -> dict:
             "-t", f"{total_out_dur:.2f}",
             "-c:v", "libx264",
             "-preset", "veryfast",
-            "-crf", "22",
+            "-crf", "21",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
             "-b:a", "128k",
@@ -463,7 +467,22 @@ def select_script(track: str | None = None, script_id: str | None = None) -> dic
         scripts = [s for s in scripts if s["track"] == track]
     if not scripts:
         raise ValueError(f"No scripts available for track '{track}'.")
-    return random.choice(scripts)
+
+    # Rotate through least-used scripts so consecutive runs don't repeat
+    counts = Counter()
+    if LOG_FILE.exists():
+        try:
+            with open(LOG_FILE, newline="", encoding="utf-8") as f:
+                for row in csv.DictReader(f):
+                    sid = row.get("script_id")
+                    if sid:
+                        counts[sid] += 1
+        except Exception:
+            pass
+
+    min_count = min(counts[s["id"]] for s in scripts)
+    least_used = [s for s in scripts if counts[s["id"]] == min_count]
+    return random.choice(least_used)
 
 
 def main():
