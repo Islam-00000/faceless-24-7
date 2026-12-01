@@ -1,0 +1,315 @@
+import argparse
+import asyncio
+import json
+import os
+import random
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+import edge_tts
+
+BASE_DIR = Path(__file__).resolve().parent
+ASSETS_BG_DIR = BASE_DIR / "assets" / "backgrounds"
+ASSETS_MUSIC_DIR = BASE_DIR / "assets" / "music"
+OUTPUT_DIR = BASE_DIR / "output"
+SCRIPTS_FILE = BASE_DIR / "scripts_bank.json"
+
+
+def format_ass_time(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    centis = int(round((seconds - int(seconds)) * 100))
+    if centis >= 100:
+        secs += 1
+        centis -= 100
+    return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
+
+
+def build_ass_subtitles(words: list[dict], ass_path: Path, is_ru: bool = False) -> None:
+    """
+    Build CapCut/Hormozi-style centered 9:16 ASS subtitles with active word highlight.
+    words: list of {"text": str, "start": float, "end": float}
+    """
+    font_name = "DejaVu Sans" if os.name != "nt" else "Arial"
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,{font_name},74,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,3,5,60,60,120,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    lines = [header]
+    chunk_size = 3
+    chunks = [words[i : i + chunk_size] for i in range(0, len(words), chunk_size)]
+
+    for c_idx, chunk in enumerate(chunks):
+        next_chunk_start = chunks[c_idx + 1][0]["start"] if c_idx + 1 < len(chunks) else None
+        for w_idx, w in enumerate(chunk):
+            w_start = w["start"]
+            if w_idx + 1 < len(chunk):
+                w_end = chunk[w_idx + 1]["start"]
+            elif next_chunk_start is not None:
+                w_end = min(w["end"] + 0.15, next_chunk_start)
+            else:
+                w_end = w["end"] + 0.25
+
+            if w_end <= w_start:
+                w_end = w_start + 0.08
+
+            styled_parts = []
+            for j, item in enumerate(chunk):
+                clean_word = item["text"].replace("{", "").replace("}", "").upper()
+                if j == w_idx:
+                    # Bright yellow highlight + slight pop
+                    styled_parts.append(r"{\c&H00FFFF&\fscx112\fscy112}" + clean_word + r"{\c&HFFFFFF&\fscx100\fscy100}")
+                else:
+                    styled_parts.append(clean_word)
+
+            text_line = " ".join(styled_parts)
+            lines.append(
+                f"Dialogue: 0,{format_ass_time(w_start)},{format_ass_time(w_end)},Default,,0,0,0,,{text_line}\n"
+            )
+
+    ass_path.write_text("".join(lines), encoding="utf-8")
+
+
+def split_sentence_to_words(text: str, start_sec: float, dur_sec: float) -> list[dict]:
+    raw_words = [w for w in text.strip().split() if w]
+    if not raw_words:
+        return []
+    total_chars = sum(max(1, len(w)) for w in raw_words)
+    result = []
+    cursor = start_sec
+    for w in raw_words:
+        w_dur = dur_sec * (max(1, len(w)) / total_chars)
+        result.append({"text": w, "start": cursor, "end": cursor + w_dur})
+        cursor += w_dur
+    return result
+
+
+async def _run_tts(text: str, voice: str, mp3_path: Path, boundary: str) -> list[dict]:
+    communicate = edge_tts.Communicate(
+        text=text,
+        voice=voice,
+        rate="+10%",
+        boundary=boundary,
+    )
+    words = []
+    with open(mp3_path, "wb") as f:
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                f.write(chunk["data"])
+            elif chunk["type"] == "WordBoundary":
+                start_sec = chunk["offset"] / 10_000_000.0
+                dur_sec = chunk["duration"] / 10_000_000.0
+                words.append({
+                    "text": chunk["text"],
+                    "start": start_sec,
+                    "end": start_sec + dur_sec,
+                })
+            elif chunk["type"] == "SentenceBoundary":
+                start_sec = chunk["offset"] / 10_000_000.0
+                dur_sec = chunk["duration"] / 10_000_000.0
+                words.extend(split_sentence_to_words(chunk["text"], start_sec, dur_sec))
+    return words
+
+
+async def synthesize_voice(text: str, voice: str, mp3_path: Path) -> list[dict]:
+    """Generate 1.1x speed TTS audio via Edge-TTS and return word timestamps."""
+    clean_text = (
+        text.replace(" — ", ", ")
+        .replace(" – ", ", ")
+        .replace(" - ", ", ")
+        .replace("—", ", ")
+    )
+    for candidate_voice in (voice, "en-US-AndrewMultilingualNeural"):
+        for boundary in ("WordBoundary", "SentenceBoundary"):
+            try:
+                words = await _run_tts(clean_text, candidate_voice, mp3_path, boundary=boundary)
+                if words:
+                    return words
+            except edge_tts.exceptions.NoAudioReceived:
+                continue
+    raise RuntimeError("Edge-TTS failed for all voice/boundary fallbacks.")
+
+
+def get_audio_duration(audio_path: Path) -> float:
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(audio_path),
+    ]
+    out = subprocess.check_output(cmd, text=True).strip()
+    return float(out)
+
+
+def pick_random_file(directory: Path, extensions: tuple[str, ...]) -> Path | None:
+    if not directory.exists():
+        return None
+    files = [p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in extensions]
+    return random.choice(files) if files else None
+
+
+def render_video(script: dict, output_dir: Path) -> dict:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    full_text = f"{script['hook']} {script['body']} {script['cta']}"
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    base_name = f"{script['id']}_{timestamp}"
+    final_mp4 = output_dir / f"{base_name}.mp4"
+    meta_json = output_dir / f"{base_name}.json"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        voice_mp3 = tmp_dir / "voice.mp3"
+        subs_ass = tmp_dir / "subtitles.ass"
+
+        words = asyncio.run(synthesize_voice(full_text, script["voice"], voice_mp3))
+        if not words:
+            raise RuntimeError("Edge-TTS returned no word boundaries.")
+
+        duration = get_audio_duration(voice_mp3) + 0.4
+        build_ass_subtitles(words, subs_ass, is_ru=(script["track"] == "ru_rf"))
+
+        # Uniquification parameters
+        speed_factor = round(random.uniform(0.985, 1.015), 4)
+        brightness = round(random.uniform(-0.03, 0.03), 3)
+        contrast = round(random.uniform(0.97, 1.05), 3)
+        saturation = round(random.uniform(0.98, 1.08), 3)
+
+        bg_clip = pick_random_file(ASSETS_BG_DIR, (".mp4", ".mov", ".webm"))
+        music_clip = pick_random_file(ASSETS_MUSIC_DIR, (".mp3", ".wav", ".m4a"))
+
+        inputs = []
+        filter_parts = []
+
+        if bg_clip:
+            inputs.extend(["-stream_loop", "-1", "-i", str(bg_clip)])
+            v_in = (
+                f"[0:v]scale=1088:1934:force_original_aspect_ratio=increase,"
+                f"crop=1080:1920,setsar=1,fps=30,"
+            )
+        else:
+            # Fast procedural animated gradient background (rendered at 270x480 then upscaled)
+            r_shift = random.randint(0, 100)
+            g_shift = random.randint(0, 100)
+            b_shift = random.randint(0, 100)
+            bg_src = (
+                f"color=c=black:s=270x480:r=30:d={duration:.2f},"
+                f"geq=r='80+60*sin(2*PI*(X/270+T*0.18+{r_shift}))':"
+                f"g='40+50*cos(2*PI*(Y/480-T*0.14+{g_shift}))':"
+                f"b='110+80*sin(2*PI*((X+Y)/600+T*0.12+{b_shift}))',"
+                f"scale=1080:1920:flags=bilinear"
+            )
+            inputs.extend(["-f", "lavfi", "-i", bg_src])
+            v_in = "[0:v]"
+
+        # Voice input is index 1
+        inputs.extend(["-i", str(voice_mp3)])
+
+        # Music input is index 2 (either file or synthesized ambient pad)
+        if music_clip:
+            inputs.extend(["-stream_loop", "-1", "-i", str(music_clip)])
+        else:
+            ambient_src = (
+                f"aevalsrc='0.3*sin(2*PI*110*t)+0.2*sin(2*PI*164.81*t)+0.2*sin(2*PI*220*t)':"
+                f"s=44100:d={duration:.2f}"
+            )
+            inputs.extend(["-f", "lavfi", "-i", ambient_src])
+
+        # Video filter: uniquification + ASS subtitles (using relative filename via cwd=tmp_dir)
+        v_filter = (
+            f"{v_in}"
+            f"eq=brightness={brightness}:contrast={contrast}:saturation={saturation},"
+            f"setpts=PTS/{speed_factor},"
+            f"ass=subtitles.ass[vout]"
+        )
+        filter_parts.append(v_filter)
+
+        # Audio filter: voice + quiet music + micro speed shift
+        music_vol = 0.10 if music_clip else 0.04
+        a_filter = (
+            f"[1:a]atempo={speed_factor},volume=1.15[voice];"
+            f"[2:a]lowpass=f=1200,volume={music_vol}[bgm];"
+            f"[voice][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+        )
+        filter_parts.append(a_filter)
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            *inputs,
+            "-filter_complex", ";".join(filter_parts),
+            "-map", "[vout]",
+            "-map", "[aout]",
+            "-t", f"{duration / speed_factor:.2f}",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-movflags", "+faststart",
+            "-map_metadata", "-1",
+            str(final_mp4),
+        ]
+
+        subprocess.run(cmd, cwd=str(tmp_dir), check=True)
+
+    offer_url = os.environ.get(script.get("offer_env", ""), "").strip() or "https://example.com/your-affiliate-link"
+    description = script["description"].replace("LINK_PLACEHOLDER", offer_url)
+
+    metadata = {
+        "script_id": script["id"],
+        "track": script["track"],
+        "title": script["title"],
+        "description": description,
+        "hashtags": script["hashtags"],
+        "offer_url": offer_url,
+        "video_path": str(final_mp4),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    meta_json.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    return metadata
+
+
+def select_script(track: str | None = None, script_id: str | None = None) -> dict:
+    scripts = json.loads(SCRIPTS_FILE.read_text(encoding="utf-8"))
+    if script_id:
+        for s in scripts:
+            if s["id"] == script_id:
+                return s
+        raise ValueError(f"Script ID '{script_id}' not found.")
+    if track:
+        scripts = [s for s in scripts if s["track"] == track]
+    if not scripts:
+        raise ValueError(f"No scripts available for track '{track}'.")
+    return random.choice(scripts)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Generate 9:16 faceless short video.")
+    parser.add_argument("--track", choices=["en_ai", "ru_rf"], default=None, help="Content track")
+    parser.add_argument("--script-id", default=None, help="Specific script ID")
+    parser.add_argument("--output-dir", default=str(OUTPUT_DIR), help="Output directory")
+    args = parser.parse_args()
+
+    script = select_script(track=args.track, script_id=args.script_id)
+    result = render_video(script, Path(args.output_dir))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
