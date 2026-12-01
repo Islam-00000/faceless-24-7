@@ -31,8 +31,8 @@ def format_ass_time(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
 
 
-def build_ass_subtitles(words: list[dict], ass_path: Path) -> None:
-    """Build centered 9:16 ASS subtitles with active word highlight."""
+def build_ass_subtitles(words: list[dict], ass_path: Path, is_ru: bool = False, total_dur: float = 25.0) -> None:
+    """Build centered 9:16 ASS subtitles with active word highlight and safe mobile margins."""
     font_name = "DejaVu Sans" if os.name != "nt" else "Arial"
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -43,13 +43,14 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},76,&H00FFFFFF,&H0000FFFF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,7,3,5,60,60,120,1
+Style: Default,{font_name},58,&H00FFFFFF,&H0000FFFF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,6,3,5,110,110,120,1
+Style: CtaBanner,{font_name},44,&H0000FFFF,&H0000FFFF,&H00000000,&HCC000000,-1,0,0,0,100,100,0,0,3,12,0,2,80,80,320,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
-    chunk_size = 3
+    chunk_size = 2
     chunks = [words[i : i + chunk_size] for i in range(0, len(words), chunk_size)]
 
     for c_idx, chunk in enumerate(chunks):
@@ -70,7 +71,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             for j, item in enumerate(chunk):
                 clean_word = item["text"].replace("{", "").replace("}", "").upper()
                 if j == w_idx:
-                    styled_parts.append(r"{\c&H00FFFF&\fscx112\fscy112}" + clean_word + r"{\c&HFFFFFF&\fscx100\fscy100}")
+                    styled_parts.append(r"{\c&H00FFFF&\fscx108\fscy108}" + clean_word + r"{\c&HFFFFFF&\fscx100\fscy100}")
                 else:
                     styled_parts.append(clean_word)
 
@@ -78,6 +79,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             lines.append(
                 f"Dialogue: 0,{format_ass_time(w_start)},{format_ass_time(w_end)},Default,,0,0,0,,{text_line}\n"
             )
+
+    cta_start = max(0.0, total_dur - 4.5)
+    cta_text = "ССЫЛКА В ПРОФИЛЕ И ЗАКРЕПЕ" if is_ru else "LINK IN BIO & PINNED COMMENT"
+    lines.append(
+        f"Dialogue: 1,{format_ass_time(cta_start)},{format_ass_time(total_dur)},CtaBanner,,0,0,0,,{cta_text}\n"
+    )
 
     ass_path.write_text("".join(lines), encoding="utf-8")
 
@@ -335,7 +342,7 @@ def render_video(script: dict, output_dir: Path) -> dict:
             raise RuntimeError("Edge-TTS returned no word boundaries.")
 
         duration = get_audio_duration(voice_mp3) + 0.4
-        build_ass_subtitles(words, subs_ass)
+        build_ass_subtitles(words, subs_ass, is_ru=(script["track"] == "ru_rf"), total_dur=duration)
 
         # Uniquification parameters
         speed_factor = round(random.uniform(0.985, 1.015), 4)
